@@ -180,6 +180,17 @@ def _resolve(cwd: str, path: str) -> str:
     return os.path.normpath(path if os.path.isabs(path) else os.path.join(cwd, path))
 
 
+# A `cd` target that arrives inside quotes keeps its variable unexpanded, so the directory it names cannot be known here.
+# Reporting that as "does not exist" sends whoever reads the gate after a bug that is not there.
+_UNEXPANDED = re.compile(r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _unexpanded(path: str) -> str:
+    """The shell variable left unexpanded in ``path``, or "" when there is none."""
+    match = _UNEXPANDED.search(path)
+    return match.group(0) if match else ""
+
+
 def _short(command: str, limit: int = 80) -> str:
     one = " ".join(command.split())
     return one if len(one) <= limit else one[:limit - 3] + "..."
@@ -956,8 +967,15 @@ def evaluate(act: Action, deadline: Optional[float] = None) -> Outcome:
         out.reasons.append("`%s` skips the repository's git hooks. Run the command without it; if a hook fails, fix "
                            "what it reports." % act.bypass_flag)
     if not os.path.isdir(act.cwd):
-        out.errors.append("the working directory %s does not exist on the Hermes host (a remote terminal backend?)"
-                          % act.cwd)
+        variable = _unexpanded(act.cwd)
+        if variable:
+            out.errors.append("the working directory %s still carries the shell variable %s, so which directory it "
+                              "names is unknown here (a quoted `cd` is never expanded). Re-run it with the literal "
+                              "path: `workdir=/absolute/path`, or `cd /absolute/path`." % (act.cwd, variable))
+        else:
+            out.errors.append("the working directory %s does not exist on the Hermes host%s"
+                              % (act.cwd, "; if it exists only on another machine, behind a remote terminal backend, "
+                                            "Foreman cannot inspect this command"))
         return out
     try:
         root = detector.find_repo(act.cwd, deadline=deadline)
@@ -1139,6 +1157,53 @@ def _spec(refspec: str) -> str:
     return refspec[1:] if refspec.startswith("+") else refspec
 
 
+# A vendor merge publishes the vendor's own, already-public commits. Their history is not this push's to answer for, but
+# "already public" has to be PROVEN, not read from anything an agent or a clone can edit: a release tag counts only when
+# the pinned URL below (a constant here, never `remote.*.url` or a refspec in the repo's config) lists the same commit
+# under the same tag name, and that commit is an ancestor of what is being pushed. Anything short of that -- offline, a
+# tag the vendor never published, a moved tag -- excludes nothing, and the push is scanned exactly as it was.
+UPSTREAM_RELEASE_URL = "https://github.com/NousResearch/hermes-agent.git"
+UPSTREAM_TAG_CANDIDATES = 3  # newest release tags merged into HEAD that are checked
+UPSTREAM_LS_REMOTE_BUDGET_SECONDS = 6.0  # its own deadline: a slow remote must not starve the scan that follows
+
+
+def _verified_upstream_release_commits(repo: Repo, head: str) -> tuple:
+    """([commit sha, ...], [tag, ...]) of the newest release tags merged into ``head`` that the pinned upstream lists at
+    the same commit; ([], []) whenever any check fails."""
+    try:
+        tags = [t for t in (repo.try_git("tag", "--merged", head + "^{commit}", "--sort=-creatordate", "--list", "v*")
+                            or "").split() if t][:UPSTREAM_TAG_CANDIDATES]
+        if not tags:
+            return [], []
+        listing = Repo(repo.root, budget=UPSTREAM_LS_REMOTE_BUDGET_SECONDS).git("ls-remote", "--tags", UPSTREAM_RELEASE_URL)
+    except GitError:  # includes the timeout: fail closed
+        return [], []
+    direct, peeled = {}, {}
+    for line in listing.splitlines():
+        sha, _, ref = line.partition("\t")
+        if len(sha) != 40 or not ref.startswith("refs/tags/"):
+            continue
+        name = ref[len("refs/tags/"):]
+        if name.endswith("^{}"):
+            peeled[name[:-3]] = sha
+        else:
+            direct[name] = sha
+    commits, names = [], []
+    for tag in tags:
+        local = repo.try_git("rev-parse", "--verify", "-q", tag + "^{commit}")
+        published = peeled.get(tag) or direct.get(tag)
+        if local and published == local and repo.try_git("merge-base", "--is-ancestor", local, head + "^{commit}") is not None:
+            commits.append(local)
+            names.append(tag)
+    return commits, names
+
+
+def _release_exclusion_note(tags: list) -> str:
+    return ("Foreman: the history reachable from upstream release %s is already public (the tag lists the same commit "
+            "at %s), so the per-commit secret scan skipped it; the final diff, the commit messages and every other rule "
+            "still cover the whole push." % (", ".join(tags), UPSTREAM_RELEASE_URL))
+
+
 def _push_report(repo: Repo, act: Action, out: Outcome):
     positional, options = _push_parse(act.args)
     positional = _tag_refspecs(positional)
@@ -1242,7 +1307,11 @@ def _push_report(repo: Repo, act: Action, out: Outcome):
         else:
             return _published_push_report(repo, head, upstream)
     base, label = repo.base_ref(head)
-    return detector.scan_range(repo, base, head, scope="push", base_label=label)
+    exclude, tags = _verified_upstream_release_commits(repo, head)
+    report = detector.scan_range(repo, base, head, scope="push", base_label=label, exclude=tuple(exclude))
+    if exclude:
+        report.notes.append(_release_exclusion_note(tags))
+    return report
 
 
 def _bare_push_remote(repo: Repo, branch: str) -> str:
@@ -1377,8 +1446,12 @@ def _published_push_report(repo: Repo, head: str, tip: str, tip_label: str = "")
     it only for a file git names among the base's incoming ones (a list git cannot give is an error; a part of it
     git cannot give is left out, which keeps more findings)."""
     def scan(base, label):
-        return detector.scan_range(repo, base, head, scope="push", base_label=label)
+        report = detector.scan_range(repo, base, head, scope="push", base_label=label, exclude=tuple(exclude))
+        if exclude:
+            report.notes.append(_release_exclusion_note(tags))
+        return report
 
+    exclude, tags = _verified_upstream_release_commits(repo, head)
     tip_label = tip_label or head + "@{upstream}"
     fork, label = repo.base_ref(head, remote_only=True)
     if not fork or _is_ancestor(repo, fork, tip):

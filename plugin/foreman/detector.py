@@ -1714,11 +1714,14 @@ def _read_text(path: str) -> Optional[str]:
 def scan_range(repo: Repo, base: Optional[str], head: str = "HEAD", check: Optional[str] = None,
                extra_messages: str = "", scope: str = "range", base_label: Optional[str] = None,
                sarif=(), sarif_threshold: Optional[float] = None, sarif_scope: Optional[str] = None,
-               sarif_at_head: bool = False) -> Report:
+               sarif_at_head: bool = False, exclude=()) -> Report:
     """What publishing ``base..head`` would publish: the final diff, plus every commit's patch for secrets. Without a
     base (a branch with no ancestor on the remote), the whole history of ``head``. SARIF reports (the base's
     .foreman.json ``sarif`` key, plus the explicit ``sarif`` paths) add their blockers and notes; with
-    ``sarif_at_head`` a configured report is read as committed in ``head`` (a pull request that is not checked out)."""
+    ``sarif_at_head`` a configured report is read as committed in ``head`` (a pull request that is not checked out).
+    ``exclude`` are commits whose whole history is already public by someone else's hand (the caller has verified that
+    against the publisher); only the per-commit and binary re-read passes skip what is reachable from them. The final
+    diff, the messages and every other rule still cover the whole range."""
     rev_range = "%s..%s" % (base, head) if base else head
     diff_from = base or repo.empty_tree
     name_status = repo.git("diff", "--name-status", "-M", *_DIFF_OPTS, diff_from, head)
@@ -1727,11 +1730,16 @@ def scan_range(repo: Repo, base: Optional[str], head: str = "HEAD", check: Optio
     allowed_paths = allowed_paths_in(messages)
     version_of = _versions(repo, rev=head)
     diff = repo.git("diff", "-M", *_DIFF_OPTS, diff_from, head)
-    history = repo.git("log", "-p", "--cc", *_DIFF_OPTS, "--format=", rev_range)
+    # Merge commits are not history-scanned: the combined diff (--cc) lists lines a merge merely inherits from one parent
+    # (a vendor merge flagged 8 fixtures nobody touched), while every line a merge puts in the tree is covered by the
+    # final diff above, and every transient line lives in a non-merge commit, scanned here. `exclude` skips the commits
+    # whose whole history the caller has proven is already public.
+    excluded = ("--no-merges", *(("--not", *exclude) if exclude else ()))
+    history = repo.git("log", "-p", "--cc", *_DIFF_OPTS, "--format=", rev_range, *excluded)
     # The same in the history: a secret added and removed again in a file git shows as binary.
     hidden = sorted({p for p, _line in _binary_entries(history) if p and not _BINARY_PATTERN.search(p)})
     if hidden:
-        history += "\n" + repo.git("log", "-p", "--cc", *_SCAN_OPTS, "--format=", rev_range, "--", *hidden)
+        history += "\n" + repo.git("log", "-p", "--cc", *_SCAN_OPTS, "--format=", rev_range, *excluded, "--", *hidden)
     findings = detect(diff + _shown_as_binary_reread(repo, diff, diff_from, head), deleted,
                       history=history, renamed=renamed, allowed_paths=allowed_paths, new_files=added_from_name_status(name_status),
                       version_of=version_of, deadline=repo.deadline)
