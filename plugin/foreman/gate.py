@@ -1529,7 +1529,11 @@ def _multi_ref_report(repo: Repo, plans: list, remote: str, out: "Outcome", ever
         elif tip and base == tip:
             report = seen[key] = _published_push_report(repo, head, tip, "%s/%s" % (remote, dst), shared=shared)
         else:
-            report = seen[key] = detector.scan_range(repo, base, head, scope="push", base_label=base_label)
+            exclude, tags = _verified_upstream_release_commits(repo, head, shared)
+            report = seen[key] = detector.scan_range(repo, base, head, scope="push", base_label=base_label,
+                                                     exclude=tuple(exclude))
+            if exclude:
+                report.notes.append(_release_exclusion_note(tags))
         for f in report.findings:
             key = (f.rule, f.file, f.line, f.allowed, f.fingerprint)
             found.setdefault(key, f)
