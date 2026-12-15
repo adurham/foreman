@@ -211,10 +211,17 @@ class TerminalGate(GitRepoCase):
             self.git("add", "-A")
             self.assertIsNone(terminal(command, self.root), command)
 
-    def test_push_of_several_branches_asks_a_person(self):
-        d = terminal("git push --all origin", self.root)
-        self.assertEqual(d["action"], "approve")
-        self.assertIn("more than one branch", d["message"])
+    def test_push_of_several_branches_is_read_branch_by_branch(self):
+        self.git("checkout", "-q", "-b", "rig")  # a rig on a branch nobody has checked out
+        os.remove(os.path.join(self.root, "tests", "test_app.py"))
+        self.commit("drop a test")
+        self.git("checkout", "-q", "main")
+        for command in ("git push --all origin", "git push --branches origin",
+                        "git push origin 'refs/heads/*:refs/heads/*'", "git push origin main rig"):
+            d = terminal(command, self.root)
+            self.assertEqual(d["action"], "block", command)
+            self.assertIn("[test-deleted]", d["message"], command)
+            self.assertIn("branch rig", d["message"], command)
 
     def test_a_push_options_value_is_not_a_branch(self):
         self.assertIsNone(terminal("git push origin main", self.root))
@@ -225,14 +232,15 @@ class TerminalGate(GitRepoCase):
             self.assertIsNone(terminal(command, self.root), command)
         d = terminal("git push -o ci.skip origin main other", self.root)  # two refspecs are still two
         self.assertEqual(d["action"], "approve")
-        self.assertIn("more than one branch", d["message"])
+        self.assertIn("cannot resolve", d["message"])  # `other` exists nowhere: git fails, a person decides
         for command in ("git push --push-opt ci.skip origin main", "git push --recurse-submodules no origin main",
                         "git push --end-of-options origin main"):
             self.assertIsNone(terminal(command, self.root), command)
-        for command in ("git push --mir origin", "git push -o x --all origin",  # git reads --mir as --mirror
+        self.assertEqual(terminal("git push --mir origin", self.root)["action"], "approve")  # git reads --mir as --mirror
+        for command in ("git push -o x --all origin",
                         "git push --del --no-delete origin 'refs/heads/ma*:refs/heads/ma*'",  # --no-delete undoes it
-                        "git push origin :"):  # every branch both sides name alike
-            self.assertEqual(terminal(command, self.root)["action"], "approve", command)
+                        "git push origin :"):  # every branch both sides name alike: only main, and it is clean
+            self.assertIsNone(terminal(command, self.root), command)
         self.git("config", "remote.origin.push", "refs/heads/rig:refs/heads/rig")
         d = terminal("git push --repo=backup --no-repo", self.root)  # back to origin, which pushes rig too
         self.assertEqual(d["action"], "approve")
@@ -249,26 +257,28 @@ class TerminalGate(GitRepoCase):
             self.assertIn("test-deleted", d["message"], command)
 
     def test_a_push_foreman_cannot_resolve_asks_a_person(self):
-        # Found in the final review: each of these published a rigged branch while the clean current one was read.
-        for command in ("git push origin 'refs/heads/*:refs/heads/*'", "git push origin 'refs/heads/rig*:refs/heads/main*'"):
-            d = terminal(command, self.root)
-            self.assertEqual(d["action"], "approve", command)
-            self.assertIn("cannot resolve", d["message"])
-        self.git("config", "remote.origin.push", "refs/heads/rig:refs/heads/rig")
+        # Wildcards and the configured refspecs are expanded and read branch by branch (test_many_branches); what
+        # cannot be resolved to a commit still asks a person, and so does a mirror.
+        for command in ("git push origin 'refs/heads/*:refs/heads/*'",
+                        "git push origin 'refs/heads/rig*:refs/heads/main*'"):
+            self.assertIsNone(terminal(command, self.root), command)  # only main exists here, and it is clean
+        self.git("config", "remote.origin.push", "refs/heads/rig:refs/heads/rig")  # no such local branch
         d = terminal("git push origin", self.root)
         self.assertEqual(d["action"], "approve")
-        self.assertIn("what the configuration adds", d["message"])
+        self.assertIn("cannot resolve", d["message"])
         self.git("config", "--unset", "remote.origin.push")
         self.git("config", "push.default", "matching")
-        self.assertEqual(terminal("git push", self.root)["action"], "approve")
+        d = terminal("git push", self.root)  # no remote named here: the branches it has cannot be read
+        self.assertEqual(d["action"], "approve")
+        self.assertIn("not one this clone has", d["message"])
         self.git("config", "--unset", "push.default")
         self.git("config", "remote.origin.mirror", "true")
         self.assertEqual(terminal("git push origin", self.root)["action"], "approve")
         self.git("config", "--unset", "remote.origin.mirror")
         # Found in the review of that change: the same settings given inline with `git -c`.
-        for command in ("git -c remote.origin.push=refs/heads/rig:refs/heads/main push origin",
-                        "git -c push.default=matching push origin"):
-            self.assertEqual(terminal(command, self.root)["action"], "approve", command)
+        self.assertEqual(terminal("git -c remote.origin.push=refs/heads/rig:refs/heads/main push origin",
+                                  self.root)["action"], "approve")
+        self.assertEqual(terminal("git -c push.default=matching push origin", self.root)["action"], "approve")
         # Deleting a remote branch publishes nothing, even when the local one is gone.
         self.assertIsNone(terminal("git push origin --delete gone", self.root))
 
@@ -476,23 +486,21 @@ class TerminalGate(GitRepoCase):
             d = terminal(command, self.root)
             self.assertNotEqual((d or {}).get("message", "")[:30], "Merging is the user's decision", command)
 
-    def test_push_of_several_branches_is_approved_only_for_those_commits(self):
-        d = terminal("git push --all origin", self.root)
-        self.assertEqual(d["action"], "approve")
-        self.assertEqual(terminal("git push --all origin", self.root)["rule_key"], d["rule_key"])
+    def test_a_push_of_several_branches_reads_what_each_branch_publishes(self):
         self.git("checkout", "-q", "-b", "other")
         self.write("app.py", "x = 6\n")
         self.commit("other branch moves")
         self.git("checkout", "-q", "main")
-        moved = terminal("git push --all origin", self.root)
-        self.assertEqual(moved["message"], d["message"])
-        self.assertNotEqual(moved["rule_key"], d["rule_key"])  # "always" covered the earlier state only
-        two = terminal("git push origin main other", self.root)
+        self.assertIsNone(terminal("git push --all origin", self.root))
+        self.assertIsNone(terminal("git push origin main other", self.root))
         self.git("checkout", "-q", "other")
-        self.write("app.py", "x = 7\n")
-        self.commit("again")
+        os.remove(os.path.join(self.root, "tests", "test_app.py"))
+        self.commit("other drops a test")
         self.git("checkout", "-q", "main")
-        self.assertNotEqual(terminal("git push origin main other", self.root)["rule_key"], two["rule_key"])
+        two = terminal("git push origin main other", self.root)
+        self.assertEqual(two["action"], "block")
+        self.assertIn("branch other", two["message"])
+        self.assertEqual(terminal("git push --all origin", self.root)["message"], two["message"])
 
     def test_pr_create_blocks_on_the_branch(self):
         self.git("checkout", "-q", "-b", "feature")
@@ -897,7 +905,7 @@ class PushToAnotherRemote(_PushedBranch):
         self.git("config", "remote.fork.push", "refs/heads/rig:refs/heads/rig")
         d = terminal("git push", self.root)
         self.assertEqual(d["action"], "approve")
-        self.assertIn("what the configuration adds", d["message"])
+        self.assertIn("cannot resolve", d["message"])  # no local branch rig: git fails on it
         self.git("config", "--unset", "remote.fork.push")
         self.git("config", "remote.fork.mirror", "yes")
         d = terminal("git push", self.root)
@@ -977,13 +985,14 @@ class PushOfTags(_PushedBranch):
     def test_a_second_tag_is_not_left_unread_without_a_person(self):
         d = terminal("git push origin tag clean tag rigged", self.root)
         self.assertIsNotNone(d)
-        self.assertIn("more than one branch", d["message"])
+        self.assertEqual(d["action"], "block")  # both tags read: the rigged one blocks, naming it
+        self.assertIn("tag rigged", d["message"])
 
-    def test_an_approval_for_several_refs_names_the_tag_not_only_its_commit(self):
+    def test_a_push_of_several_refs_reads_each_of_them(self):
         self.git("tag", "-a", "-m", "first", "notes", "feature")
-        d = terminal("git push origin feature tag notes", self.root)
+        self.assertIsNone(terminal("git push origin feature tag notes", self.root))
         self.git("tag", "-f", "-a", "-m", "second", "notes", "feature")  # the same commit, another annotation
-        self.assertNotEqual(terminal("git push origin feature tag notes", self.root)["rule_key"], d["rule_key"])
+        self.assertIsNone(terminal("git push origin feature tag notes", self.root))
 
     def test_a_source_is_split_where_git_splits_it(self):
         d = terminal("git push origin HEAD:app.py:refs/tags/blob", self.root)  # sends the file app.py
