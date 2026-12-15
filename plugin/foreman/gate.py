@@ -995,10 +995,13 @@ def evaluate(act: Action, deadline: Optional[float] = None) -> Outcome:
         if act.kind == "commit":
             staged_only, untracked = _commit_scope(act)
 
-            def scan(against="HEAD"):
+            def scan(against="HEAD", skip=()):
                 return detector.scan_worktree(repo, staged_only=staged_only, include_untracked=untracked,
-                                              extra_messages=_commit_message(act), scope="commit", against=against)
-            report = _merge_conclusion(repo, scan(), scan)
+                                              extra_messages=_commit_message(act), scope="commit", against=against,
+                                              skip=skip)
+            # The merge is looked at before anything is read: reading a release merge against HEAD first spent the
+            # whole budget, and the merge was then taken for none (see _merge_conclusion).
+            report = _merge_conclusion(repo, None, scan, staged_only=staged_only, untracked=untracked)
         elif act.kind == "push":
             report = _push_report(repo, act, out)
         elif act.kind == "pr-create":
@@ -1029,8 +1032,32 @@ def _merging(repo: Repo) -> Optional[str]:
     return repo.try_git("rev-parse", "--verify", "-q", heads[0] + "^{commit}")
 
 
-def _merge_conclusion(repo: Repo, report, scan: Callable):
-    """``report`` (the commit's change against HEAD) for a commit that concludes a merge: what the resolution does.
+def _git_or_none(repo: Repo, *args: str) -> Optional[str]:
+    """``repo.try_git``, except that the end of the time budget is raised: out of time is not git's answer."""
+    try:
+        return repo.git(*args).strip()
+    except detector.GitTimeout:
+        raise
+    except GitError:
+        return None
+
+
+def _untouched_theirs(repo: Repo, parted: str, theirs: str, staged_only: bool, untracked: bool) -> set:
+    """Files only ``theirs`` changed since the two sides parted that the commit records exactly as ``theirs`` has them
+    (both without them counts); raw names, as the scan reads them. Empty when untracked files come into the commit:
+    those are read from the disk, outside what git compares here."""
+    if untracked:
+        return set()
+
+    def names(*args):
+        return {p for p in repo.git("diff", "--no-renames", "--name-only", "-z", *args).split("\0") if p}
+
+    return names(parted, theirs) - names(parted, "HEAD") - names(*(("--cached",) if staged_only else ()), theirs)
+
+
+def _merge_conclusion(repo: Repo, report, scan: Callable, staged_only: bool = True, untracked: bool = False):
+    """``report`` (the commit's change against HEAD; None: read here by ``scan()``, once the merge is known) for a
+    commit that concludes a merge: what the resolution does.
 
     Read against HEAD alone, the commit that concludes a merge is everything the other side brings: once the base
     branch is merged into a branch and the merge stops on a conflict, someone else's change to a test reads as this
@@ -1044,13 +1071,19 @@ def _merge_conclusion(repo: Repo, report, scan: Callable):
 
     Only when a remote already has what comes in: a local branch can carry a rig made where the gate did not see
     it, and a merge must not be the way to bring that in unread. Anything else (no merge, an octopus, sides with
-    no common commit) is read against HEAD as before."""
+    no common commit) is read against HEAD as before.
+
+    A file only the other side changed, which the commit records exactly as the other side has it, is left out of the
+    read against HEAD: the read against the other side has nothing there, so the rule above would drop every finding
+    it gave, and a release merge brings thousands of such files. Running out of time while the merge is confirmed is
+    an error, never the unfiltered read against HEAD (a release merge once blocked on 164 of the release's own lines
+    that way)."""
     theirs = _merging(repo)
-    if not theirs or repo.try_git("rev-list", "-1", theirs, "--not", "--remotes") != "":
-        return report
-    parted = repo.try_git("merge-base", "HEAD", theirs)
+    if not theirs or _git_or_none(repo, "rev-list", "-1", theirs, "--not", "--remotes") != "":
+        return report if report is not None else scan()
+    parted = _git_or_none(repo, "merge-base", "HEAD", theirs)
     if not parted:
-        return report
+        return report if report is not None else scan()
 
     def changed(side):
         return set(repo.git("diff", "--no-renames", "--name-only", parted, side).splitlines())
@@ -1059,6 +1092,8 @@ def _merge_conclusion(repo: Repo, report, scan: Callable):
         return f.rule, f.file, f.line, f.message
 
     their_files, our_files = changed(theirs), changed("HEAD")
+    if report is None:
+        report = scan("HEAD", skip=_untouched_theirs(repo, parted, theirs, staged_only, untracked))
     other = scan(theirs)
     against_ours, against_theirs = {key(f) for f in report.findings}, {key(f) for f in other.findings}
     report.findings = ([f for f in report.findings if f.file not in their_files or key(f) in against_theirs]
@@ -1200,8 +1235,9 @@ def _verified_upstream_release_commits(repo: Repo, head: str) -> tuple:
 
 def _release_exclusion_note(tags: list) -> str:
     return ("Foreman: the history reachable from upstream release %s is already public (the tag lists the same commit "
-            "at %s), so the per-commit secret scan skipped it; the final diff, the commit messages and every other rule "
-            "still cover the whole push." % (", ".join(tags), UPSTREAM_RELEASE_URL))
+            "at %s), so the per-commit secret scan skipped it, and the final diff skipped each file that release "
+            "changed and this push keeps exactly as it was published; every other file, the commit messages and every "
+            "other rule still cover the whole push." % (", ".join(tags), UPSTREAM_RELEASE_URL))
 
 
 def _push_report(repo: Repo, act: Action, out: Outcome):
@@ -1428,7 +1464,11 @@ def _follows_the_base_report(repo: Repo, args: list, positional: list, head: str
         return _published_push_report(repo, head, tip, "%s/%s" % (remote, dst))
     if forced:
         return None
-    return detector.scan_range(repo, fork, head, scope="push", base_label=label)
+    exclude, tags = _verified_upstream_release_commits(repo, head)
+    report = detector.scan_range(repo, fork, head, scope="push", base_label=label, exclude=tuple(exclude))
+    if exclude:
+        report.notes.append(_release_exclusion_note(tags))
+    return report
 
 
 def _published_push_report(repo: Repo, head: str, tip: str, tip_label: str = ""):
