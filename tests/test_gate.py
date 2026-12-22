@@ -158,6 +158,35 @@ class TerminalGate(GitRepoCase):
         self.git("add", "-A")
         self.assertEqual(terminal("git commit -m x", self.root)["action"], "block")
 
+    def test_a_skip_in_a_patch_file_named_by_the_message_waits_for_the_user(self):
+        self.git("checkout", "-q", "-b", "port")
+        patch = "patches/0064-port.patch"
+        text = " def test_x():\n     raise unittest." + "SkipTest\n+    more = 1\n"  # line 2 is upstream's own
+        self.write(patch, text)
+        self.git("add", "-A")
+        d = terminal("git commit -m port", self.root)
+        self.assertEqual(d["action"], "block")
+        self.assertIn("[test-skipped] %s:2" % patch, d["message"])
+        self.assertIn("nothing is waiting", commands.handle_slash("allow"))  # not marked: nothing a person can allow
+        message = "port\n\n%s %s: a line of the upstream test it passes by" % (detector.MARKER, patch)
+        for _ in range(2):  # marked, and blocked however often the agent asks
+            d = terminal("git commit -m '%s'" % message, self.root)
+            self.assertEqual(d["action"], "block")
+            self.assertIn("You cannot allow it yourself", d["message"])
+        short_id = re.search(r"id ([0-9a-f]{8})", d["message"]).group(1)
+        self.assertIn("allowed", commands.handle_slash("allow " + short_id))
+        self.assertIsNone(terminal("git commit -m '%s'" % message, self.root))
+        self.assertEqual(terminal("git commit -m port", self.root)["action"], "block")  # the grant is for the marked one
+        # Once committed, the push reads the line in the commit's own message and the same grant covers it.
+        self.git("commit", "-qm", message)
+        self.assertIsNone(terminal("git push origin HEAD", self.root))
+        # Another skip in the same patch, under the same message, is a new decision.
+        self.write(patch, text + "+  @unittest." + "expectedFailure\n")
+        self.git("add", "-A")
+        d = terminal("git commit -m '%s'" % message, self.root)
+        self.assertEqual(d["action"], "block")
+        self.assertIn("[test-skipped] %s:4" % patch, d["message"])
+
     def test_grants_expire(self):
         self.write("tests/test_app.py", SKIP + "  # " + detector.MARKER + " flaky\n")
         self.git("add", "-A")

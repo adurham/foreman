@@ -448,6 +448,66 @@ class RenamedTests(unittest.TestCase):
         self.assertEqual(self.rules(diff), [("test-skipped", 1)])
 
 
+class SkipsInPatchFiles(unittest.TestCase):
+    """The text of a patch file cannot carry the marker: there it changes the patch, and a line the patch only passes
+    by no longer applies. A commit-message line that names the file marks the skips in it instead. That a marked
+    finding still waits for a person is the gate's part (test_gate.py)."""
+    PATCH = "patches/0064-port.patch"
+    TEXT = ("       raise unittest." + "SkipTest",  # a line the patch passes by: someone else's test
+            "+  @unittest." + "expectedFailure",     # a mark the patch adds
+            "-  @unittest." + "expectedFailure")     # a mark the patch takes away
+
+    def found(self, path, message, text=TEXT):
+        """(rule, marked) of each finding of a commit that adds ``text`` to ``path`` with that message."""
+        return [(f.rule, f.allowed) for f in
+                detector.detect(hunk(path, *text), allowed_paths=detector.allowed_paths_in(message))]
+
+    @staticmethod
+    def allow(path):
+        return "port\n\n" + detector.MARKER + " " + path + ": lines of the upstream test it passes by\n"
+
+    def test_a_commit_message_line_marks_every_skip_in_the_patch_it_names(self):
+        for path in (self.PATCH, "fixes/port.diff", "tests/fix.patch"):
+            self.assertEqual(self.found(path, self.allow(path)), [("test-skipped", True)] * 3, path)
+
+    def test_without_that_line_they_block_as_before(self):
+        for message in ("port", "port\n\n" + detector.MARKER + " " + self.PATCH + ":\n",  # a reason is required
+                        "never write " + detector.MARKER + " " + self.PATCH + ": like this\n"):
+            self.assertEqual(self.found(self.PATCH, message), [("test-skipped", False)] * 3, message)
+
+    def test_the_line_names_that_file_exactly(self):
+        for named in ("0064-port.patch", "patches", "patches/", "patches/*.patch", "./" + self.PATCH, "/" + self.PATCH,
+                      self.PATCH[:-len(".patch")], self.PATCH + ".orig", self.PATCH.upper(), "patches/0065-port.patch"):
+            self.assertEqual(self.found(self.PATCH, self.allow(named)), [("test-skipped", False)] * 3, named)
+
+    def test_a_line_that_can_carry_the_marker_still_needs_it(self):
+        # Any other kind of file is as before: naming it in the message marks no skip in it.
+        for path in ("tests/test_a.py", "app/helpers.py", "patches/apply.py", self.PATCH + ".py", self.PATCH + "ed",
+                     "0064.patch/test_a.py", "fixes/diff"):
+            self.assertEqual(self.found(path, self.allow(path)), [("test-skipped", False)] * 3, path)
+
+    def test_only_the_skips_are_marked(self):
+        key = "+K = '" + GHP + "a" * 36 + "'"
+        self.assertEqual(self.found(self.PATCH, self.allow(self.PATCH), [key]), [("secret", False)])
+        history = detector.detect("", history=hunk(self.PATCH, key), allowed_paths={self.PATCH})
+        self.assertEqual([(f.rule, f.allowed) for f in history], [("secret-history", False)])
+
+    def test_however_the_skip_was_found(self):
+        conditional = ["+    @pytest.mark." + "skipif(sys.platform == 'win32', reason='posix')"]  # in a patch not new
+        self.assertEqual(self.found(self.PATCH, self.allow(self.PATCH), conditional), [("test-skipped", True)])
+        renamed = change("tests/fix.patch", [" " + RenamedTests.DEF], [" def _" + RenamedTests.DEF[4:]])
+        for allowed_paths in ((), {"tests/fix.patch"}):
+            self.assertEqual([(f.rule, f.allowed) for f in detector.detect(renamed, allowed_paths=allowed_paths)],
+                             [("test-skipped", bool(allowed_paths))])
+
+    def test_the_mark_is_all_that_changes(self):
+        # The id is the one of any marked line: that line of that file, above that next line.
+        plain, marked = (detector.detect(hunk(self.PATCH, *self.TEXT), allowed_paths=allowed_paths)
+                         for allowed_paths in ((), {self.PATCH}))
+        self.assertEqual([dict(f.to_dict(), allowed=True) for f in plain], [f.to_dict() for f in marked])
+        self.assertEqual(len({f.fingerprint for f in marked}), 3)
+
+
 class DefaultCheckProtection(unittest.TestCase):
     """With no .foreman.json, the usual test entry points are still protected."""
 
