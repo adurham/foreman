@@ -1830,7 +1830,7 @@ def _published_unchanged(repo: Repo, base: str, head: str, releases) -> set:
 def scan_range(repo: Repo, base: Optional[str], head: str = "HEAD", check: Optional[str] = None,
                extra_messages: str = "", scope: str = "range", base_label: Optional[str] = None,
                sarif=(), sarif_threshold: Optional[float] = None, sarif_scope: Optional[str] = None,
-               sarif_at_head: bool = False, exclude=()) -> Report:
+               sarif_at_head: bool = False, exclude=(), history: bool = True) -> Report:
     """What publishing ``base..head`` would publish: the final diff, plus every commit's patch for secrets. Without a
     base (a branch with no ancestor on the remote), the whole history of ``head``. SARIF reports (the base's
     .foreman.json ``sarif`` key, plus the explicit ``sarif`` paths) add their blockers and notes; with
@@ -1839,7 +1839,8 @@ def scan_range(repo: Repo, base: Optional[str], head: str = "HEAD", check: Optio
     against the publisher); the per-commit and binary re-read passes skip what is reachable from them, and the final
     diff and the default checks skip each file an excluded release changed that ``head`` keeps exactly as it was
     published (``_published_unchanged``). The messages, the configured check, every other file and every other rule
-    still cover the whole range."""
+    still cover the whole range. ``history=False`` reads the final diff and the messages only, not the per-commit
+    patches: for a range over the caller's commit cap, which says so in a note (the gate's 0010)."""
     rev_range = "%s..%s" % (base, head) if base else head
     diff_from = base or repo.empty_tree
     name_status = repo.git("diff", "--name-status", "-M", *_DIFF_OPTS, diff_from, head)
@@ -1856,13 +1857,13 @@ def scan_range(repo: Repo, base: Optional[str], head: str = "HEAD", check: Optio
     # final diff above, and every transient line lives in a non-merge commit, scanned here. `exclude` skips the commits
     # whose whole history the caller has proven is already public.
     excluded = ("--no-merges", *(("--not", *exclude) if exclude else ()))
-    history = repo.git("log", "-p", "--cc", *_DIFF_OPTS, "--format=", rev_range, *excluded)
+    hist = repo.git("log", "-p", "--cc", *_DIFF_OPTS, "--format=", rev_range, *excluded) if history else ""
     # The same in the history: a secret added and removed again in a file git shows as binary.
-    hidden = sorted({p for p, _line in _binary_entries(history) if p and not _BINARY_PATTERN.search(p)})
+    hidden = sorted({p for p, _line in _binary_entries(hist) if p and not _BINARY_PATTERN.search(p)})
     if hidden:
-        history += "\n" + repo.git("log", "-p", "--cc", *_SCAN_OPTS, "--format=", rev_range, *excluded, "--", *hidden)
+        hist += "\n" + repo.git("log", "-p", "--cc", *_SCAN_OPTS, "--format=", rev_range, *excluded, "--", *hidden)
     findings = detect(diff + _shown_as_binary_reread(repo, diff, diff_from, head),
-                      [p for p in deleted if p not in owned], history=history,
+                      [p for p in deleted if p not in owned], history=hist,
                       renamed=[r for r in renamed if not set(r) <= owned], allowed_paths=allowed_paths,
                       new_files=added_from_name_status(name_status), version_of=version_of, deadline=repo.deadline)
     check = check_command_at(repo, base, check)
